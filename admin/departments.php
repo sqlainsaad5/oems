@@ -46,7 +46,9 @@ if (is_post()) {
 $rows = db()->query(
     'SELECT d.*,
             (SELECT COUNT(*) FROM batches b WHERE b.department_id=d.id) AS batch_count,
-            (SELECT COUNT(*) FROM students s WHERE s.department_id=d.id) AS student_count
+            (SELECT COUNT(*) FROM students s
+              LEFT JOIN batches sb ON sb.id=s.batch_id
+              WHERE s.department_id=d.id OR (s.department_id IS NULL AND sb.department_id=d.id)) AS student_count
      FROM departments d ORDER BY d.name'
 )->fetchAll();
 $editId = (int)request('edit', 0);

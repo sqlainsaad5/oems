@@ -24,6 +24,8 @@ if (is_post()) {
             'password' => (string)request('password'),
             'student_id' => trim((string)request('student_id')),
             'course_id' => (int)request('course_id', 0) ?: null,
+            'department_id' => (int)request('department_id', 0) ?: null,
+            'batch_id' => (int)request('batch_id', 0) ?: null,
             'employee_id' => trim((string)request('employee_id')),
             'department' => trim((string)request('department')),
             'phone' => trim((string)request('phone')),
@@ -56,6 +58,22 @@ if (is_post()) {
             $data['phone'] = normalize_pk_mobile($data['phone']) ?? $data['phone'];
         }
 
+        // A batch belongs to a department: fill the department from the batch when not chosen.
+        if ($data['role'] === 'student' && $data['batch_id']) {
+            $bd = db()->prepare('SELECT department_id FROM batches WHERE id=?');
+            $bd->execute([$data['batch_id']]);
+            $batchDept = $bd->fetchColumn();
+            if ($batchDept === false) {
+                $errors['batch_id'] = 'Invalid batch.';
+            } elseif ($batchDept !== null) {
+                if (!$data['department_id']) {
+                    $data['department_id'] = (int)$batchDept;
+                } elseif ((int)$batchDept !== $data['department_id']) {
+                    $errors['batch_id'] = 'Selected batch belongs to a different department.';
+                }
+            }
+        }
+
         if (!$errors) {
             try {
                 db()->beginTransaction();
@@ -67,8 +85,8 @@ if (is_post()) {
                     ]);
                     $uid = (int)db()->lastInsertId();
                     if ($data['role'] === 'student') {
-                        db()->prepare('INSERT INTO students (user_id, course_id, student_id, phone) VALUES (?,?,?,?)')
-                            ->execute([$uid, $data['course_id'], $data['student_id'], $data['phone'] ?: null]);
+                        db()->prepare('INSERT INTO students (user_id, course_id, department_id, batch_id, student_id, phone) VALUES (?,?,?,?,?,?)')
+                            ->execute([$uid, $data['course_id'], $data['department_id'], $data['batch_id'], $data['student_id'], $data['phone'] ?: null]);
                     } elseif ($data['role'] === 'teacher') {
                         db()->prepare('INSERT INTO teachers (user_id, employee_id, department, phone) VALUES (?,?,?,?)')
                             ->execute([$uid, $data['employee_id'], $data['department'] ?: null, $data['phone'] ?: null]);
@@ -92,11 +110,11 @@ if (is_post()) {
                         $exists = db()->prepare('SELECT id FROM students WHERE user_id=?');
                         $exists->execute([$id]);
                         if ($exists->fetch()) {
-                            db()->prepare('UPDATE students SET course_id=?, student_id=?, phone=? WHERE user_id=?')
-                                ->execute([$data['course_id'], $data['student_id'], $data['phone'] ?: null, $id]);
+                            db()->prepare('UPDATE students SET course_id=?, department_id=?, batch_id=?, student_id=?, phone=? WHERE user_id=?')
+                                ->execute([$data['course_id'], $data['department_id'], $data['batch_id'], $data['student_id'], $data['phone'] ?: null, $id]);
                         } else {
-                            db()->prepare('INSERT INTO students (user_id, course_id, student_id, phone) VALUES (?,?,?,?)')
-                                ->execute([$id, $data['course_id'], $data['student_id'], $data['phone'] ?: null]);
+                            db()->prepare('INSERT INTO students (user_id, course_id, department_id, batch_id, student_id, phone) VALUES (?,?,?,?,?,?)')
+                                ->execute([$id, $data['course_id'], $data['department_id'], $data['batch_id'], $data['student_id'], $data['phone'] ?: null]);
                         }
                     } elseif ($data['role'] === 'teacher') {
                         $exists = db()->prepare('SELECT id FROM teachers WHERE user_id=?');
@@ -149,7 +167,9 @@ if (is_post()) {
         while (($row = fgetcsv($fh)) !== false) {
             if (count($row) < 5) { $failed++; continue; }
             [$fullName, $username, $email, $studentId, $courseCode] = array_map('trim', $row);
-            $password = $row[5] ?? 'password123';
+            $password = trim((string)($row[5] ?? '')) ?: 'password123';
+            $deptCode = trim((string)($row[6] ?? ''));
+            $batchRef = trim((string)($row[7] ?? ''));
             try {
                 $courseId = null;
                 if ($courseCode !== '') {
@@ -157,12 +177,36 @@ if (is_post()) {
                     $c->execute([$courseCode]);
                     $courseId = $c->fetchColumn() ?: null;
                 }
+                $departmentId = null;
+                if ($deptCode !== '') {
+                    $dq = db()->prepare('SELECT id FROM departments WHERE code=?');
+                    $dq->execute([$deptCode]);
+                    $departmentId = ($v = $dq->fetchColumn()) ? (int)$v : null;
+                    if ($departmentId === null) { $failed++; continue; }
+                }
+                $batchId = null;
+                if ($batchRef !== '') {
+                    // Batch by exact name ("Batch 2024") or by year (2024), within the department if given.
+                    $bq = db()->prepare(
+                        'SELECT id, department_id FROM batches
+                         WHERE (name=? OR year=?) AND (? IS NULL OR department_id=?)
+                         ORDER BY (name=?) DESC, id LIMIT 1'
+                    );
+                    $yr = ctype_digit($batchRef) ? (int)$batchRef : 0;
+                    $bq->execute([$batchRef, $yr, $departmentId, $departmentId, $batchRef]);
+                    $b = $bq->fetch();
+                    if (!$b) { $failed++; continue; }
+                    $batchId = (int)$b['id'];
+                    if ($departmentId === null && $b['department_id'] !== null) {
+                        $departmentId = (int)$b['department_id'];
+                    }
+                }
                 db()->beginTransaction();
                 db()->prepare('INSERT INTO users (username, email, password, full_name, role, status) VALUES (?,?,?,?,?,?)')
                     ->execute([$username, $email, password_hash($password, PASSWORD_DEFAULT), $fullName, 'student', 'active']);
                 $uid = (int)db()->lastInsertId();
-                db()->prepare('INSERT INTO students (user_id, course_id, student_id) VALUES (?,?,?)')
-                    ->execute([$uid, $courseId, $studentId]);
+                db()->prepare('INSERT INTO students (user_id, course_id, department_id, batch_id, student_id) VALUES (?,?,?,?,?)')
+                    ->execute([$uid, $courseId, $departmentId, $batchId, $studentId]);
                 db()->commit();
                 $created++;
             } catch (Throwable) {
@@ -200,6 +244,8 @@ $listStmt = db()->prepare(
 $listStmt->execute($params);
 $users = $listStmt->fetchAll();
 $courses = db()->query('SELECT id, name, code FROM courses WHERE status="active" ORDER BY name')->fetchAll();
+$departments = db()->query("SELECT id, code, name FROM departments WHERE status='active' ORDER BY name")->fetchAll();
+$batches = db()->query("SELECT id, name, year, department_id FROM batches WHERE status='active' ORDER BY year DESC, name")->fetchAll();
 
 $editId = (int)request('edit', 0);
 $editUser = null;
@@ -419,6 +465,35 @@ require dirname(__DIR__) . '/includes/header.php';
                             </select>
                         </div>
                     </div>
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label>Department</label>
+                            <?php $selDept = (int)($editProfile['department_id'] ?? old('department_id', 0)); ?>
+                            <select class="form-select" name="department_id" id="fieldDepartment">
+                                <option value="">— Select —</option>
+                                <?php foreach ($departments as $d): ?>
+                                    <option value="<?= (int)$d['id'] ?>" <?= $selDept === (int)$d['id'] ? 'selected' : '' ?>><?= e($d['code'] . ' — ' . $d['name']) ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label>Batch</label>
+                            <?php $selBatch = (int)($editProfile['batch_id'] ?? old('batch_id', 0)); ?>
+                            <select class="form-select" name="batch_id" id="fieldBatch">
+                                <option value="">— Select —</option>
+                                <?php foreach ($batches as $b): ?>
+                                    <?php
+                                        $bStart = preg_match('/\b(20\d{2})\b/', (string)$b['name'], $bm) ? (int)$bm[1] : (int)$b['year'];
+                                        $bLabel = 'Batch ' . $bStart . ' – ' . (int)$b['year'];
+                                    ?>
+                                    <option value="<?= (int)$b['id'] ?>" data-department="<?= (int)($b['department_id'] ?? 0) ?>" <?= $selBatch === (int)$b['id'] ? 'selected' : '' ?>><?= e($bLabel) ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                            <?php if (!empty($errors['batch_id'])): ?>
+                                <small class="field-error" style="color:var(--danger,#b91c1c);display:block;margin-top:4px"><?= e($errors['batch_id']) ?></small>
+                            <?php endif; ?>
+                        </div>
+                    </div>
                 </div>
                 <div id="teacherFields" <?= $formRole === 'teacher' ? '' : 'style="display:none"' ?>>
                     <div class="form-row">
@@ -468,7 +543,8 @@ require dirname(__DIR__) . '/includes/header.php';
             <?= csrf_field() ?>
             <input type="hidden" name="action" value="bulk_csv">
             <div class="modal-body">
-                <p>CSV columns: <code>full_name, username, email, student_id, course_code, password(optional)</code></p>
+                <p>CSV columns: <code>full_name, username, email, student_id, course_code, password(optional), department_code(optional), batch(optional)</code></p>
+                <p style="color:var(--muted);font-size:.9em">Batch can be its name (e.g. <code>Batch 2024</code>) or year (e.g. <code>2024</code>). Rows with an unknown department or batch are skipped.</p>
                 <div class="form-group">
                     <label>CSV file</label>
                     <input class="form-control" type="file" name="csv_file" accept=".csv,text/csv" required>
@@ -543,6 +619,28 @@ require dirname(__DIR__) . '/includes/header.php';
 
   role?.addEventListener('change', sync);
   sync();
+
+  // Show only batches of the chosen department; picking a batch fills its department.
+  const deptSel = document.getElementById('fieldDepartment');
+  const batchSel = document.getElementById('fieldBatch');
+  function filterBatches(){
+    if (!deptSel || !batchSel) return;
+    const d = deptSel.value;
+    Array.from(batchSel.options).forEach((o) => {
+      if (!o.value) return;
+      const bd = o.getAttribute('data-department') || '0';
+      const show = !d || bd === '0' || bd === d;
+      o.hidden = !show;
+      if (!show && o.selected) batchSel.value = '';
+    });
+  }
+  deptSel?.addEventListener('change', filterBatches);
+  batchSel?.addEventListener('change', () => {
+    const o = batchSel.selectedOptions[0];
+    const bd = o ? (o.getAttribute('data-department') || '0') : '0';
+    if (deptSel && bd !== '0' && !deptSel.value) { deptSel.value = bd; filterBatches(); }
+  });
+  filterBatches();
 
   document.querySelectorAll('[data-create-role]').forEach((btn) => {
     btn.addEventListener('click', () => {

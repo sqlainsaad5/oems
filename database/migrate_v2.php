@@ -174,6 +174,16 @@ try {
         $isCli
     );
 
+    // Backfill: students with a batch but no department take the batch's department
+    exec_safe(
+        $pdo,
+        'UPDATE students s JOIN batches b ON b.id=s.batch_id
+         SET s.department_id=b.department_id
+         WHERE s.department_id IS NULL AND b.department_id IS NOT NULL',
+        'backfill students.department_id from batch',
+        $isCli
+    );
+
     // Ensure at least one default section per exam that has questions but no sections
     $exams = $pdo->query(
         "SELECT e.id FROM exams e
